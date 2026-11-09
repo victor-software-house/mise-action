@@ -1,0 +1,842 @@
+mise-download-url-replacements
+
+From: Victor Araújo <victor@victor-software-house.com>
+
+Downstream-Reason: Download mise, its signed checksums and its packslip through the MISE_URL_REPLACEMENTS rules that mise itself honors, so CI fetches everything through one mirror. Plain keys follow mise's rule: in order, every occurrence, first rule that yields a different valid URL wins; regex: keys are skipped. Credentials in a rewritten URL reach curl on stdin, never argv, and a failed mirror download falls back to the original URL.
+Upstream-Status: not-submitted
+Drop-When: Upstream jdx/mise-action applies MISE_URL_REPLACEMENTS to its own downloads with credentials kept off the command line.
+---
+ .github/workflows/test.yml        |   38 +++++
+ README.md                         |   19 +++
+ dist/index.js                     |  Bin
+ dist/index.js.map                 |  Bin
+ scripts/url-replacements.test.mjs |  273 +++++++++++++++++++++++++++++++++++++
+ src/index.ts                      |  110 +++++++++++----
+ src/url-replacements.ts           |  123 +++++++++++++++++
+ 7 files changed, 537 insertions(+), 26 deletions(-)
+ create mode 100644 scripts/url-replacements.test.mjs
+ create mode 100644 src/url-replacements.ts
+
+diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
+index 839d70a904508c657fe95285c32e9ba2ae563b4f..146d076f8cb15e658ccd54e0df347f04c573125f 100644
+--- a/.github/workflows/test.yml
++++ b/.github/workflows/test.yml
+@@ -620,6 +620,44 @@ jobs:
+         shell: bash
+         run: test "$(cat "$MISE_ACTION_CURL_ATTEMPTS")" = 3
+ 
++  url_replacements:
++    timeout-minutes: 10
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with:
++          persist-credentials: false
++      - name: Record curl command lines
++        shell: bash
++        run: |
++          real_curl="$(command -v curl)"
++          mock_bin="$RUNNER_TEMP/mock-bin"
++          mkdir -p "$mock_bin"
++          cat > "$mock_bin/curl" <<EOF
++          #!/usr/bin/env bash
++          printf '%s\n' "\$*" >> "\$MISE_ACTION_CURL_LOG"
++          exec "$real_curl" "\$@"
++          EOF
++          chmod +x "$mock_bin/curl"
++          echo "$mock_bin" >> "$GITHUB_PATH"
++          echo "MISE_ACTION_CURL_LOG=$RUNNER_TEMP/curl-log" >> "$GITHUB_ENV"
++      - name: Setup mise through an unreachable mirror
++        uses: $/
++        env:
++          MISE_URL_REPLACEMENTS: '{"https://github.com/": "https://ci:url-replacements-test-secret@mirror.invalid/github/"}'
++        with:
++          cache: false
++          install: false
++          mise_dir: ${{ runner.temp }}/mise-url-replacements
++          version: 2026.11.5
++      - run: mise --version
++      - name: Check the mirror was tried without credentials on the command line
++        shell: bash
++        run: |
++          grep -q 'https://mirror.invalid/github/jdx/mise/releases/download/v2026.11.5/mise-v2026.11.5-' "$MISE_ACTION_CURL_LOG"
++          grep -q 'https://mirror.invalid/github/jdx/mise/releases/download/v2026.11.5/packslip.sigstore.json' "$MISE_ACTION_CURL_LOG"
++          ! grep -q 'url-replacements-test-secret' "$MISE_ACTION_CURL_LOG"
++
+   test-typescript:
+     timeout-minutes: 10
+     name: TypeScript Tests
+diff --git a/README.md b/README.md
+index 5077916253c2bc8ce625b256c74f505439acaceb..4df77084fe206121bc125f89c3693da2d116c076 100644
+--- a/README.md
++++ b/README.md
+@@ -447,6 +447,25 @@ When a repo mise lock file is present, the action automatically runs
+ `bootstrap: true`; use `bootstrap_skip` and `bootstrap_args` for bootstrap
+ customization.
+ 
++## Download mise through a mirror
++
++The action downloads mise, its signed checksums and its packslip through the
++[`MISE_URL_REPLACEMENTS`](https://mise.jdx.dev/url-replacements.html) rules
++that mise itself uses, so one setting routes both through the mirror:
++
++```yaml
++- uses: jdx/mise-action@v4
++  env:
++    MISE_URL_REPLACEMENTS: '{"https://github.com/": "https://mirror.example.com/github/"}'
++```
++
++The action applies plain keys as mise does and skips `regex:` keys. Every
++download is still verified against mise's signatures. Credentials in a
++replacement URL are masked in the log and passed to curl on stdin, never on its
++command line, so they need curl on the runner. When a download through the
++mirror fails after one retry, the action warns and downloads from the original
++URL with the full retry policy.
++
+ ## Alternative Installation
+ 
+ Alternatively, mise is easy to use in GitHub Actions even without this:
+diff --git a/dist/index.js b/dist/index.js
+index 887f17ee7f3dc075660fd02384009c9fdcfec867..f0ac168660cc5bd05571a05d5304d7054a6705a9 100644
+GIT binary patch
+delta 4783
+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
+Y6$q&{N<{UeRW&5@v-{DqI{MB30hQ`ZX#fBK
+
+delta 507
+zcmXAkOK4MJ5QXu^)LQGKO`24#I@X%R_9oUEU$NCDv9;Bh2{AP;loFEvHdn$;xDSE|
+zB6_w8Zu;+oOBWV|xRHnmf}o3{d-sBfYX$$}W|%WGocYeDA3g2)`=0g)+n~XR?eL=y
+zJJ64v7{D$JVmJ0+FZN*w!w4XV5rh!NDE8w34q^<4a2Q8GIErx`!vu~af+%7*fk{k3
+zM;r;9#57J}2B(q48JxvAoW}*Ea1pbZ!zEnCJkrP@iz`^bBCcWy%eaQ?$l=E8{D)rm
+z&6j+~*L}B{-*_SmFJnRZ^A->KJiD=8=24k0^Tb%SX*n)6TdqTM^ne_*AuKmVuI&k3
+zZu|;_yKirEL7R=notwF+PSJQ<)$B?!w^}YPmljrerL;ATH$AuIxoW4HLdC7?r2gDh
+zvgOKjJ`w6_cX-n;xymEM)HdBZ*}}C=;ZV#GLUyV=<r|<$`MJvD@^_V^GfL4?sZ^lk
+zbaLz1vn_`_t0oN75;ZavxTw^qX^>Gd8>Y3E_#g6njUzHIIOA6YI?2C=3j0cMSbh~8
+zkez27T>ldf$cK+JeUc2$O2^=ja&e8n4N=o7Dy;h{YFBJac}l*=A*n3;yD#b-dHN4s
+CKeqS)
+
+diff --git a/dist/index.js.map b/dist/index.js.map
+index 5f9737bd63a03f60bfde574cfb5dcffd753387ab..2e9cd0e3266bb7d99604830dcb21a56e79afe66f 100644
+GIT binary patch
+delta 5012
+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
+E0HOU>VE_OC
+
+delta 2548
+zcmXBUd03Q10LSrXfK|lhMiIev6%Ry^#RG3;K@<>my;eX#z*{`l18)>T#T!I%7D@)o
+z8!tRF(<RL;rNlC`Or^5&Ow>#(%YHxj<MVxHXWyN7o_Tk-_R(YQ&6kg~M-G?gR+Z;f
+zl?$)~dvE{^G=PTS2#vrA8iN*`!3A8w4cx&4Ji!Z^KvVFBX5a(O!593X1?Zq9=%E#~
+z27hP+ZJ`~shXCjRfzT0xAQ(D92pAv~Izt!e3f&+Kx<e1>3B8~<^nt$65Bftm7$E{8
+zVE{zIKo|tk5CgF=7~)_E425A}g5fX%MxLrFANBl;ybFs)gBiv^JS0FOjD;jfh7=eF
+zsgMTgFdinrM3@AVVG2xzX^;WaVFt{ESzv+LFbC$sJjjIkumBdqB3KMdU@2t5GFT4T
+zumW-*7goY5SPglw2G+tlSPvUuBW!|vD1gmS2wPw)6u~x-V1;5Rfp_3t*bb$jpbU1v
+zd+<K&gk7*3_P}1)2m7HM4!}V;1c%`WRKQU<2FKw9oP<;G0i1>p;S78PXW<;!pb|cY
+z^Kbz^fs61dT!PQwbGQswpbGemzl5t$4cFi+_!_RmH*f>Kg`4mld=Iza2e=J);4aj_
+zkMI-x4ENv{_!WMG`|toB!XtPLPvCcW3bpVIp2G|H175<P@CshTU+_2l18?A8_z&K$
+zzpzN;17pY7GY*V~X}~mO9GOOp6VsT{GR}+(<I1=(?u-ZH$#^kMn5K+3(~R+9nlrwP
+zAJc--F)bNA(~4=$_%m&owoE&wJrlrmU;>$rOb`>ybYemn0~5-0X1Xw4nQlxN)1B$T
+z^kjN5y_r5tU#1_^p9yD-Oav3j3}B*|fy^K#nu%dznZZmPGlUt+3}Z~paApKEk{QK}
+zX3WeOCZ0)P5}C0~5|hlNFyok1CXGpF#xoO`iOeKsGBbsl%1mQ2nCZ+6W+pR>u`sil
+zIm}#U9+Sz;XBIFEnYu66Vvd$DOPMTY8MB<pW>zpcOfIvMS;eeo@|ZQuT4o)yp4q@`
+zWHvGROaZf*DP*=VTbUwZ!=I8EdRgvBKe|a41e#mRvO5Vmw)-=sxZox$^=7BK36=e{
+zpXekj)2_9&rRGS{(_U3f$Ph8IcE8zOS++>gL0Y1dU8N~|u0|FtFn8c*`>4vjMZ!y2
+z%Hzej`o*$Oy>ZUh<w;@F<ypm*G-c5i<2{4#RYz&Kx-?YfKClXRwS1^mXjKKqfwDkv
+z_AABjFH+Wq-gXvIQXhWYr*1XQ2Fu#S6FOOQ+Nx8PZ*@Xff8*4#E~2GOJ-$pUYw{O5
+zNYj(m0W#d2;3LBaoe1VN8dc^!S!iuhPp!h+L5{ZG)=B-1*`b=r84*Egs^VX(h^^l<
+z*4D~Y+b#oN`m5?>C(%cm;>;nkHvXWeEQmhfEOVmYG*ctrT178j6u|w|WuU6PIYW5K
+zBPWuK(y*_vxw1405uN3cU2_`PEU&C0*+tdJZo*SNc~LA(>MD-Iwk;*eK^9)j?5A3|
+z7K{DTbnB2#mPO=tvFklt?wItnm9*^1>MGr`5<PHe@&3xNJ46JilkH3DkJ(FBW*yh4
+zl*&xeQKg==3TJ64TjHYHc@&G7($^;8AS?Qp1*%G8EcRRdFw<R{rX2PzwU@$Q)rQ3h
+zcWLmv=u>(xMtDp8y=h*up!0T(dRw&y>$w@b2}hOvppDSjHhUF|bfL_e65*;kT@MjW
+zWZAR1236DCB!ZQG-8iggxR@z?WU5_Fu+7K2SX>frF~-Q)ph%-Jk}(EF%Ic6rKh@Qz
+zSOmHSMH!7zn2!vN=#49))$DUtQ6$SeGQ3pv5Gl0zX}&n2G~W_&EXjUK*Z}EXSREow
+u8_qbYyF2r7Cmg@4(!WfsA3E_#Xr-lpf~)L1>U<;H*@Y#-aMnI7IqQD`?9B)O
+
+diff --git a/scripts/url-replacements.test.mjs b/scripts/url-replacements.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fa594ae962e8e1c721a41f75749099ea8a5f752
+--- /dev/null
++++ b/scripts/url-replacements.test.mjs
+@@ -0,0 +1,273 @@
++import assert from 'node:assert/strict'
++import { Buffer } from 'node:buffer'
++import { execFile } from 'node:child_process'
++import http from 'node:http'
++import test from 'node:test'
++import { packslipIdentity, verifyAgainstPackslip } from '../src/packslip.ts'
++import {
++  curlUserConfig,
++  downloadTarget,
++  parseUrlReplacements,
++  replaceUrl,
++  withUrlReplacements
++} from '../src/url-replacements.ts'
++
++const asset =
++  'https://github.com/jdx/mise/releases/download/v2026.1.0/mise-v2026.1.0-linux-x64.tar.zst'
++
++function recorder() {
++  const log = { warnings: [], secrets: [] }
++  log.warning = message => log.warnings.push(message)
++  log.setSecret = secret => log.secrets.push(secret)
++  return log
++}
++
++test('reads rules from a JSON object in order', () => {
++  const log = recorder()
++  assert.deepEqual(
++    parseUrlReplacements('{"https://github.com/":"https://a/","x":"y"}', log),
++    [
++      ['https://github.com/', 'https://a/'],
++      ['x', 'y']
++    ]
++  )
++  assert.deepEqual(log.warnings, [])
++})
++
++test('ignores an unset value, and warns about one that is not an object of strings', () => {
++  const log = recorder()
++  assert.equal(parseUrlReplacements(undefined, log), undefined)
++  assert.equal(parseUrlReplacements('', log), undefined)
++  assert.deepEqual(log.warnings, [])
++  for (const bad of ['{', '[]', '"x"', 'null', '{"a":1}']) {
++    assert.equal(parseUrlReplacements(bad, log), undefined, bad)
++  }
++  assert.equal(log.warnings.length, 5)
++})
++
++test('replaces a plain key and keeps the rest of the URL', () => {
++  assert.equal(
++    replaceUrl(asset, [['https://github.com/', 'https://mirror.example/gh/']]),
++    'https://mirror.example/gh/jdx/mise/releases/download/v2026.1.0/mise-v2026.1.0-linux-x64.tar.zst'
++  )
++})
++
++test('replaces every occurrence of a plain key, as mise does', () => {
++  assert.equal(
++    replaceUrl('https://h/v1/a/v1', [['v1', 'v2']]),
++    'https://h/v2/a/v2'
++  )
++})
++
++test('uses the first rule that changes the URL', () => {
++  assert.equal(
++    replaceUrl(asset, [
++      ['https://example.org/', 'https://never/'],
++      ['https://github.com/jdx/', 'https://first/'],
++      ['https://github.com/', 'https://second/']
++    ]),
++    asset.replace('https://github.com/jdx/', 'https://first/')
++  )
++})
++
++test('skips a rule that leaves the URL unchanged or makes it invalid', () => {
++  assert.equal(
++    replaceUrl(asset, [
++      ['https://github.com/', 'https://github.com/'],
++      ['https://', 'not a url '],
++      ['https://github.com/', 'https://mirror/']
++    ]),
++    asset.replace('https://github.com/', 'https://mirror/')
++  )
++})
++
++test('skips regex rules', () => {
++  assert.equal(replaceUrl(asset, [['regex:^https://github\\.com/', 'https://x/']]), asset)
++})
++
++test('takes credentials out of the URL', () => {
++  assert.deepEqual(downloadTarget('https://ci:p%40ss@mirror.example/a'), {
++    url: 'https://mirror.example/a',
++    credentials: 'ci:p@ss'
++  })
++  assert.deepEqual(downloadTarget('https://mirror.example/a'), {
++    url: 'https://mirror.example/a'
++  })
++})
++
++test('curl reads the credentials from its stdin config', async t => {
++  const credentials = 'ci:t"o\\k:en'
++  const server = http.createServer((req, res) => {
++    res.end(req.headers.authorization ?? 'none')
++  })
++  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
++  t.after(() => server.close())
++  const url = `http://127.0.0.1:${server.address().port}/`
++  const got = await new Promise((resolve, reject) => {
++    const child = execFile('curl', ['-K', '-', '-fsS', url], (err, stdout) =>
++      err ? reject(err) : resolve(stdout)
++    )
++    child.stdin.end(curlUserConfig(credentials))
++  })
++  assert.equal(got, `Basic ${Buffer.from(credentials).toString('base64')}`)
++})
++
++test('fetches the original URL when no rule matches', async () => {
++  const log = recorder()
++  const calls = []
++  const got = await withUrlReplacements(
++    asset,
++    [['https://example.org/', 'https://mirror/']],
++    async (target, mirrored) => {
++      calls.push([target, mirrored])
++      return 'ok'
++    },
++    log
++  )
++  assert.equal(got, 'ok')
++  assert.deepEqual(calls, [[{ url: asset }, false]])
++})
++
++test('fetches the mirror with masked credentials kept out of the URL', async () => {
++  const log = recorder()
++  const calls = []
++  await withUrlReplacements(
++    asset,
++    [['https://github.com/', 'https://ci:secret@mirror.example/']],
++    async (target, mirrored) => {
++      calls.push([target, mirrored])
++    },
++    log
++  )
++  assert.deepEqual(calls, [
++    [
++      {
++        url: asset.replace('https://github.com/', 'https://mirror.example/'),
++        credentials: 'ci:secret'
++      },
++      true
++    ]
++  ])
++  assert.deepEqual(log.secrets, ['ci:secret', 'secret'])
++  assert.deepEqual(log.warnings, [])
++})
++
++test('falls back to the original URL with a warning when the mirror fails', async () => {
++  const log = recorder()
++  const calls = []
++  const got = await withUrlReplacements(
++    asset,
++    [['https://github.com/', 'https://ci:secret@mirror.example/']],
++    async (target, mirrored) => {
++      calls.push(target.url)
++      if (mirrored) throw new Error('HTTP 503')
++      return 'from github'
++    },
++    log
++  )
++  assert.equal(got, 'from github')
++  assert.equal(calls.length, 2)
++  assert.equal(calls[1], asset)
++  assert.equal(log.warnings.length, 1)
++  assert.match(log.warnings[0], /HTTP 503/)
++  assert.doesNotMatch(log.warnings[0], /secret/)
++})
++
++test('refuses to send credentials over plain HTTP', async () => {
++  const log = recorder()
++  const calls = []
++  await withUrlReplacements(
++    asset,
++    [['https://github.com/', 'http://ci:secret@mirror.example/']],
++    async (target, mirrored) => {
++      calls.push(mirrored)
++    },
++    log
++  )
++  assert.deepEqual(calls, [false])
++  assert.match(log.warnings[0], /plain HTTP/)
++})
++
++// A fake packslip verifier that pins the release identity and treats the file
++// path as its digest, as in packslip.test.mjs.
++function packslipVerifier(version, asset, digest) {
++  return {
++    async verifyRelease(bundle, options) {
++      assert.equal(bundle, '{}')
++      assert.equal(options.identity, packslipIdentity(version))
++      return {}
++    },
++    findArtifact(statement, name) {
++      assert.equal(name, asset)
++      return { name, sha256: digest }
++    },
++    async verifyFileDigest(path, artifact) {
++      assert.equal(path, artifact.sha256)
++    }
++  }
++}
++
++test('fetches the packslip through the mirror with credentials kept out of the URL', async () => {
++  const version = '2026.11.5'
++  const asset = `mise-v${version}-linux-x64.tar.zst`
++  const log = recorder()
++  const calls = []
++  const verified = await verifyAgainstPackslip(
++    'digest',
++    version,
++    asset,
++    url =>
++      withUrlReplacements(
++        url,
++        [['https://github.com/', 'https://ci:secret@mirror.example/']],
++        async (target, mirrored) => {
++          calls.push([target, mirrored])
++          return '{}'
++        },
++        log
++      ),
++    packslipVerifier(version, asset, 'digest')
++  )
++  assert.equal(verified, true)
++  assert.deepEqual(calls, [
++    [
++      {
++        url: `https://mirror.example/jdx/mise/releases/download/v${version}/packslip.sigstore.json`,
++        credentials: 'ci:secret'
++      },
++      true
++    ]
++  ])
++  assert.deepEqual(log.warnings, [])
++})
++
++test('fetches the packslip from GitHub when the mirror lacks it', async () => {
++  const version = '2026.11.5'
++  const asset = `mise-v${version}-linux-x64.tar.zst`
++  const log = recorder()
++  const urls = []
++  const verified = await verifyAgainstPackslip(
++    'digest',
++    version,
++    asset,
++    url =>
++      withUrlReplacements(
++        url,
++        [['https://github.com/', 'https://mirror.example/']],
++        async (target, mirrored) => {
++          urls.push(target.url)
++          // index.ts treats a mirror 404 as a failure, not as a missing packslip.
++          if (mirrored) throw new Error('HTTP 404')
++          return '{}'
++        },
++        log
++      ),
++    packslipVerifier(version, asset, 'digest')
++  )
++  assert.equal(verified, true)
++  assert.deepEqual(urls, [
++    `https://mirror.example/jdx/mise/releases/download/v${version}/packslip.sigstore.json`,
++    `https://github.com/jdx/mise/releases/download/v${version}/packslip.sigstore.json`
++  ])
++  assert.match(log.warnings[0], /HTTP 404/)
++})
+diff --git a/src/index.ts b/src/index.ts
+index ac6f5f9eb7b589a670bd6ddb017c6d837813edef..de7ef1d70fcd99621e6380308f10c55e8d38f9fa 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -14,6 +14,7 @@ import { configFileGlobs, templateUsesFileHash } from './config-hash.js'
+ import { parseDuration, withThrottleRetry } from './cache-retry.js'
+ import {
+   CURL_WRITE_OUT,
++  NonRetryableError,
+   downloadError,
+   failedStatus,
+   hostOf,
+@@ -38,6 +39,12 @@ import { parseManagedPaths, selectPathAdditions } from './managed-paths.js'
+ import { misePathDirs } from './mise-path.js'
+ import { workspaceDataDir } from './data-dir.js'
+ import { isOlderThan, parseMinVersion } from './min-version.js'
++import {
++  type DownloadTarget,
++  curlUserConfig,
++  parseUrlReplacements,
++  withUrlReplacements
++} from './url-replacements.js'
+ 
+ // Default cache key template
+ const DEFAULT_CACHE_KEY_TEMPLATE =
+@@ -54,6 +61,9 @@ const verifiedShasums = new Map<string, string>()
+ 
+ type DownloadTool = 'curl' | 'wget'
+ let cachedDownloadTool: DownloadTool | undefined
++let urlReplacementRules: [string, string][] | undefined | null = null
++const urlReplacementLog = { warning: core.warning, setSecret: core.setSecret }
++
+ class MiseIntegrityMismatchError extends Error {}
+ 
+ async function run(): Promise<void> {
+@@ -1016,14 +1026,26 @@ interface DownloadResponse {
+  * `--write-out`; wget through `--server-response`, which prints each
+  * response's status line to stderr. wget gets one try because the retry loop
+  * owns the policy. With `filePath` the body goes to that file (replacing any
+- * partial one), otherwise it is returned.
++ * partial one), otherwise it is returned. Credentials from a
++ * `MISE_URL_REPLACEMENTS` rewrite reach curl on stdin, never on the command
++ * line.
+  */
+ async function requestOnce(
+-  url: string,
++  target: DownloadTarget,
+   filePath?: string
+ ): Promise<DownloadResponse> {
++  const { url, credentials } = target
+   const tool = await getDownloadTool()
+-  const opts = { silent: true, ignoreReturnCode: true }
++  if (credentials && tool !== 'curl') {
++    throw new NonRetryableError(
++      'the replacement URL has credentials, which only curl can receive off the command line; install curl'
++    )
++  }
++  const opts = {
++    silent: true,
++    ignoreReturnCode: true,
++    ...(credentials ? { input: Buffer.from(curlUserConfig(credentials)) } : {})
++  }
+   if (tool === 'curl') {
+     // The body always goes to a file and `--write-out` carries no newline:
+     // MSYS curl.exe (Rtools, Git for Windows) splits a literal newline in the
+@@ -1038,7 +1060,15 @@ async function requestOnce(
+     try {
+       const rsp = await exec.getExecOutput(
+         'curl',
+-        ['-sSL', '-w', CURL_WRITE_OUT, '--output', outPath, url],
++        [
++          ...(credentials ? ['-K', '-'] : []),
++          '-sSL',
++          '-w',
++          CURL_WRITE_OUT,
++          '--output',
++          outPath,
++          url
++        ],
+         opts
+       )
+       const { status, effectiveUrl } = parseCurlTrailer(rsp.stdout)
+@@ -1083,34 +1113,62 @@ async function requestOnce(
+   }
+ }
+ 
++function urlReplacements(): [string, string][] | undefined {
++  if (urlReplacementRules === null) {
++    urlReplacementRules = parseUrlReplacements(
++      process.env.MISE_URL_REPLACEMENTS,
++      urlReplacementLog
++    )
++  }
++  return urlReplacementRules
++}
++
++// The mirror gets one retry; then the original URL gets the full policy, so a
++// mirror outage costs seconds, not the minute of backoff.
++const MIRROR_RETRIES = 1
++
+ /**
+- * Download `url` with retries (see download-retry.ts) and return the body, or
+- * write it to `filePath` and return an empty string. With `notFoundOk`, an
+- * HTTP 404 returns undefined instead of failing.
++ * Download `url`, or its `MISE_URL_REPLACEMENTS` rewrite, with retries (see
++ * download-retry.ts) and return the body, or write it to `filePath` and return
++ * an empty string. With `notFoundOk`, an HTTP 404 from the original URL returns
++ * undefined instead of failing; a mirror that lacks the file says nothing about
++ * the release, so its 404 falls back to the original URL.
+  */
+ async function download(
+   url: string,
+   opts: { filePath?: string; notFoundOk?: boolean } = {}
+ ): Promise<string | undefined> {
+-  return retryDownload(
+-    async () => {
+-      const rsp = await requestOnce(url, opts.filePath)
+-      if (opts.notFoundOk && rsp.status === 404) return undefined
+-      const ok =
+-        rsp.exitCode === 0 &&
+-        (rsp.status === undefined || (rsp.status >= 200 && rsp.status < 300))
+-      if (ok) return rsp.body
+-      if (opts.filePath) await io.rmRF(opts.filePath)
+-      throw downloadError({
+-        url,
+-        status: failedStatus(rsp.status, rsp.exitCode),
+-        host: rsp.host,
+-        tool: rsp.tool,
+-        exitCode: rsp.exitCode,
+-        localError: rsp.localError
+-      })
+-    },
+-    { onRetry: core.warning }
++  return withUrlReplacements(
++    url,
++    urlReplacements(),
++    async (target, mirrored) =>
++      retryDownload(
++        async () => {
++          const rsp = await requestOnce(target, opts.filePath)
++          if (opts.notFoundOk && !mirrored && rsp.status === 404) {
++            return undefined
++          }
++          const ok =
++            rsp.exitCode === 0 &&
++            (rsp.status === undefined ||
++              (rsp.status >= 200 && rsp.status < 300))
++          if (ok) return rsp.body
++          if (opts.filePath) await io.rmRF(opts.filePath)
++          throw downloadError({
++            url: target.url,
++            status: failedStatus(rsp.status, rsp.exitCode),
++            host: rsp.host,
++            tool: rsp.tool,
++            exitCode: rsp.exitCode,
++            localError: rsp.localError
++          })
++        },
++        {
++          onRetry: core.warning,
++          ...(mirrored ? { retries: MIRROR_RETRIES } : {})
++        }
++      ),
++    urlReplacementLog
+   )
+ }
+ 
+diff --git a/src/url-replacements.ts b/src/url-replacements.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..49c60b35439b97a7b2fd88b2daeea85b3f3d05ff
+--- /dev/null
++++ b/src/url-replacements.ts
+@@ -0,0 +1,123 @@
++/**
++ * Apply mise's `url_replacements` rules, read from `MISE_URL_REPLACEMENTS`, to
++ * the action's own downloads, so mise itself comes from the same mirror that
++ * mise later uses for tools.
++ */
++
++/** A URL to fetch, with any `user:password` taken out of it. */
++export interface DownloadTarget {
++  url: string
++  credentials?: string
++}
++
++export interface UrlReplacementLog {
++  warning(message: string): void
++  setSecret(secret: string): void
++}
++
++/**
++ * The rules in `MISE_URL_REPLACEMENTS`, in order, or undefined when it is
++ * unset. A value that is not a JSON object of strings is ignored with a
++ * warning, so a bad setting never blocks the download from GitHub.
++ */
++export function parseUrlReplacements(
++  json: string | undefined,
++  log: Pick<UrlReplacementLog, 'warning'>
++): [string, string][] | undefined {
++  if (!json) return undefined
++  let rules: unknown
++  try {
++    rules = JSON.parse(json)
++  } catch (err) {
++    const reason = err instanceof Error ? err.message : String(err)
++    log.warning(`Ignoring MISE_URL_REPLACEMENTS: not valid JSON (${reason})`)
++    return undefined
++  }
++  if (
++    typeof rules !== 'object' ||
++    rules === null ||
++    Array.isArray(rules) ||
++    !Object.values(rules).every(v => typeof v === 'string')
++  ) {
++    log.warning(
++      'Ignoring MISE_URL_REPLACEMENTS: expected a JSON object of string replacements'
++    )
++    return undefined
++  }
++  return Object.entries(rules as Record<string, string>)
++}
++
++/**
++ * Rewrite `url` as mise does: rules apply in order, a plain key replaces every
++ * occurrence anywhere in the URL, and the first rule that turns the URL into a
++ * different valid URL wins. `regex:` rules are skipped; the action only
++ * supports plain keys.
++ */
++export function replaceUrl(url: string, rules: [string, string][]): string {
++  for (const [pattern, replacement] of rules) {
++    if (pattern.startsWith('regex:') || !url.includes(pattern)) continue
++    const replaced = url.split(pattern).join(replacement)
++    if (replaced !== url && URL.canParse(replaced)) return replaced
++  }
++  return url
++}
++
++/** Take the userinfo out of `url`, so it never reaches a command line or log. */
++export function downloadTarget(url: string): DownloadTarget {
++  const parsed = new URL(url)
++  if (!parsed.username && !parsed.password) return { url }
++  const credentials = `${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`
++  parsed.username = ''
++  parsed.password = ''
++  return { url: parsed.toString(), credentials }
++}
++
++/** A curl config, read with `curl -K -`, that passes `credentials` on stdin. */
++export function curlUserConfig(credentials: string): string {
++  const quoted = credentials
++    .replace(/\\/g, '\\\\')
++    .replace(/"/g, '\\"')
++    .replace(/\r/g, '\\r')
++    .replace(/\n/g, '\\n')
++  return `user = "${quoted}"\n`
++}
++
++/**
++ * Fetch `url` through the first matching rule. When that fails, warn and fetch
++ * the original URL instead, so a mirror outage never fails the run. `fetch`
++ * gets `mirrored` so it can treat a missing file on the mirror as a failure.
++ */
++export async function withUrlReplacements<T>(
++  url: string,
++  rules: [string, string][] | undefined,
++  fetch: (target: DownloadTarget, mirrored: boolean) => Promise<T>,
++  log: UrlReplacementLog
++): Promise<T> {
++  const replaced = rules ? replaceUrl(url, rules) : url
++  if (replaced === url) return fetch({ url }, false)
++  const target = downloadTarget(replaced)
++  try {
++    if (target.credentials) {
++      log.setSecret(target.credentials)
++      // A token passed as the user name alone has an empty password.
++      const sep = target.credentials.indexOf(':')
++      log.setSecret(
++        target.credentials.slice(sep + 1) || target.credentials.slice(0, sep)
++      )
++      // mise refuses the same downgrade.
++      if (
++        new URL(url).protocol === 'https:' &&
++        new URL(target.url).protocol === 'http:'
++      ) {
++        throw new Error('refusing to send credentials over plain HTTP')
++      }
++    }
++    return await fetch(target, true)
++  } catch (err) {
++    const reason = err instanceof Error ? err.message : String(err)
++    log.warning(
++      `Could not download ${target.url} through MISE_URL_REPLACEMENTS: ${reason}. Falling back to ${url}.`
++    )
++    return fetch({ url }, false)
++  }
++}
